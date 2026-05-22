@@ -84,7 +84,11 @@ export default function Settings() {
     setTesting(true);
     setTestResult(null);
     try {
-      const { data } = await api.post("/settings/test-connection");
+      // Build payload from current form values so the user doesn't have to save first.
+      const payload = { ...form };
+      if (!payload.consumer_secret) payload.consumer_secret = "__KEEP__";
+      if (!payload.access_token_secret) payload.access_token_secret = "__KEEP__";
+      const { data } = await api.post("/settings/test-connection", payload);
       setTestResult(data);
       if (data.ok) toast.success("Connection successful");
       else toast.error(data.error || "Connection failed");

@@ -128,9 +128,23 @@ def magento_auth(s: dict) -> OAuth1:
 def magento_get(s: dict, path: str, params: dict | None = None) -> Any:
     base = s["store_url"].rstrip("/") + "/"
     url = urljoin(base, path.lstrip("/"))
-    r = requests.get(url, auth=magento_auth(s), params=params or {}, timeout=30)
+    try:
+        r = requests.get(url, auth=magento_auth(s), params=params or {}, timeout=30)
+    except requests.exceptions.ConnectionError:
+        raise HTTPException(status_code=502, detail="Could not reach the Magento store URL")
+    except requests.exceptions.Timeout:
+        raise HTTPException(status_code=504, detail="Magento store timed out")
+    except requests.exceptions.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"Magento request failed: {type(e).__name__}")
+    if r.status_code in (401, 403):
+        raise HTTPException(status_code=502, detail="Magento authentication failed — check your OAuth credentials")
     if r.status_code >= 400:
-        raise HTTPException(status_code=502, detail=f"Magento error {r.status_code}: {r.text[:300]}")
+        # Try to extract Magento's own message
+        try:
+            msg = r.json().get("message") or r.text[:200]
+        except Exception:
+            msg = r.text[:200]
+        raise HTTPException(status_code=502, detail=f"Magento error {r.status_code}: {msg}")
     return r.json()
 
 # ---------------- Sync logic ----------------
@@ -373,10 +387,23 @@ async def put_settings(body: SettingsIn, user: dict = Depends(get_current_user))
     return settings_to_out(s)
 
 @api.post("/settings/test-connection")
-async def test_connection(user: dict = Depends(get_current_user)):
-    s = await db.settings.find_one({"id": SETTINGS_ID}, {"_id": 0})
-    if not s:
-        raise HTTPException(status_code=400, detail="No settings saved")
+async def test_connection(body: Optional[SettingsIn] = None, user: dict = Depends(get_current_user)):
+    """Test against the provided form payload if any; otherwise the saved settings."""
+    if body is not None:
+        s = body.model_dump()
+        # If user didn't re-enter secrets, fall back to saved
+        existing = await db.settings.find_one({"id": SETTINGS_ID}, {"_id": 0}) or {}
+        if not s.get("consumer_secret") or s["consumer_secret"] == "__KEEP__":
+            s["consumer_secret"] = existing.get("consumer_secret", "")
+        if not s.get("access_token_secret") or s["access_token_secret"] == "__KEEP__":
+            s["access_token_secret"] = existing.get("access_token_secret", "")
+        if not all([s.get("store_url"), s.get("consumer_key"), s.get("consumer_secret"),
+                    s.get("access_token"), s.get("access_token_secret")]):
+            raise HTTPException(status_code=400, detail="All credential fields are required")
+    else:
+        s = await db.settings.find_one({"id": SETTINGS_ID}, {"_id": 0})
+        if not s:
+            raise HTTPException(status_code=400, detail="No settings saved")
     try:
         data = magento_get(s, "/rest/V1/store/storeConfigs")
         return {"ok": True, "store_count": len(data) if isinstance(data, list) else 1}
