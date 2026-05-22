@@ -133,8 +133,13 @@ def magento_auth(s: dict) -> OAuth1:
 def magento_get(s: dict, path: str, params: dict | None = None) -> Any:
     base = s["store_url"].rstrip("/") + "/"
     url = urljoin(base, path.lstrip("/"))
+    # OAuth1 signature breaks when `requests` re-encodes params (spaces, brackets).
+    # Pre-encode them into the URL so the signature base string and the wire URL match exactly.
+    if params:
+        from urllib.parse import urlencode
+        url = url + ("&" if "?" in url else "?") + urlencode(params, quote_via=__import__("urllib.parse", fromlist=["quote"]).quote)
     try:
-        r = requests.get(url, auth=magento_auth(s), params=params or {}, timeout=30)
+        r = requests.get(url, auth=magento_auth(s), timeout=30)
     except requests.exceptions.ConnectionError:
         raise HTTPException(status_code=502, detail="Could not reach the Magento store URL")
     except requests.exceptions.Timeout:
@@ -142,7 +147,11 @@ def magento_get(s: dict, path: str, params: dict | None = None) -> Any:
     except requests.exceptions.RequestException as e:
         raise HTTPException(status_code=502, detail=f"Magento request failed: {type(e).__name__}")
     if r.status_code in (401, 403):
-        raise HTTPException(status_code=502, detail="Magento authentication failed — check your OAuth credentials")
+        try:
+            msg = r.json().get("message") or r.text[:200]
+        except Exception:
+            msg = r.text[:200]
+        raise HTTPException(status_code=502, detail=f"Magento auth rejected ({r.status_code}): {msg}")
     if r.status_code >= 400:
         # Try to extract Magento's own message
         try:
