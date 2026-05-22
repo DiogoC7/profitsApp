@@ -16,6 +16,7 @@ export default function Settings() {
     access_token: "",
     access_token_secret: "",
     auto_sync_enabled: true,
+    signature_method: "HMAC-SHA1",
   });
   const [meta, setMeta] = useState({});
   const [loading, setLoading] = useState(true);
@@ -33,6 +34,7 @@ export default function Settings() {
         consumer_key: data.consumer_key || "",
         access_token: data.access_token || "",
         auto_sync_enabled: data.auto_sync_enabled ?? true,
+        signature_method: data.signature_method || "HMAC-SHA1",
         consumer_secret: "",
         access_token_secret: "",
       }));
@@ -171,6 +173,30 @@ export default function Settings() {
                 className="mt-1.5 font-mono-data"
                 placeholder={meta.access_token_secret_set ? "••••••••" : ""}
               />
+            </div>
+          </div>
+
+          <div className="pt-4 border-t border-zinc-200">
+            <Label className="label-tiny">OAuth signature method</Label>
+            <div className="text-xs text-zinc-500 mt-1 mb-3">
+              Magento 2 default is <span className="font-mono-data">HMAC-SHA1</span>. Switch to SHA256 only if your Integration was explicitly configured that way.
+            </div>
+            <div className="flex gap-2" data-testid="settings-signature-method">
+              {["HMAC-SHA1", "HMAC-SHA256"].map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  data-testid={`signature-method-${m}`}
+                  onClick={() => setForm({ ...form, signature_method: m })}
+                  className={`px-3 py-2 rounded-md text-sm font-mono-data border transition-colors ${
+                    form.signature_method === m
+                      ? "bg-zinc-900 text-white border-zinc-900"
+                      : "bg-white text-zinc-700 border-zinc-200 hover:bg-zinc-50"
+                  }`}
+                >
+                  {m}
+                </button>
+              ))}
             </div>
           </div>
 

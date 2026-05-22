@@ -94,6 +94,7 @@ class SettingsIn(BaseModel):
     access_token: str
     access_token_secret: Optional[str] = None  # None = keep existing
     auto_sync_enabled: bool = True
+    signature_method: str = "HMAC-SHA1"
 
 class SettingsOut(BaseModel):
     store_url: str = ""
@@ -102,6 +103,7 @@ class SettingsOut(BaseModel):
     access_token: str = ""
     access_token_secret_set: bool = False
     auto_sync_enabled: bool = True
+    signature_method: str = "HMAC-SHA1"
     last_sync_at: Optional[str] = None
     last_sync_status: Optional[str] = None
     last_sync_message: Optional[str] = None
@@ -119,10 +121,13 @@ class ProductCostIn(BaseModel):
 
 # ---------------- Magento client ----------------
 def magento_auth(s: dict) -> OAuth1:
+    method = (s.get("signature_method") or "HMAC-SHA1").upper()
+    if method not in ("HMAC-SHA1", "HMAC-SHA256"):
+        method = "HMAC-SHA1"
     return OAuth1(
         s["consumer_key"], s["consumer_secret"],
         s["access_token"], s["access_token_secret"],
-        signature_method="HMAC-SHA256",
+        signature_method=method,
     )
 
 def magento_get(s: dict, path: str, params: dict | None = None) -> Any:
@@ -355,6 +360,7 @@ def settings_to_out(s: dict | None) -> SettingsOut:
         access_token=s.get("access_token", ""),
         access_token_secret_set=bool(s.get("access_token_secret")),
         auto_sync_enabled=s.get("auto_sync_enabled", True),
+        signature_method=s.get("signature_method", "HMAC-SHA1"),
         last_sync_at=s.get("last_sync_at"),
         last_sync_status=s.get("last_sync_status"),
         last_sync_message=s.get("last_sync_message"),
