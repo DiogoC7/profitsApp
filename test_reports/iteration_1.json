@@ -1,0 +1,46 @@
+{
+  "summary": "Comprehensive backend + frontend testing of Magento Profit Tracker MVP. All 31 backend pytest tests passed (auth, settings with secret persistence, sync graceful errors, profit computation, CRUD on orders/items/products, reports, protected endpoints). Frontend flows verified: login, dashboard KPIs, sidebar nav (Dashboard/Orders/Products/Reports/Settings), settings save with masking and 'keep existing secrets', graceful Test Connection error, Orders Sync Now error toast (no 500), logout. App is functional and ready.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "/api/orders/sync, /api/settings/test-connection", "issue": "Error responses bubble up raw 'HTTPSConnectionPool/Max retries exceeded...ConnectionError' strings into the UI toast. Functionality is correct (status=error, ok=false, no 500), but the messages are verbose/technical. Consider sanitizing to 'Could not reach store URL' or similar."},
+      {"endpoint": "global", "issue": "@app.on_event('startup'/'shutdown') is deprecated in modern FastAPI/Starlette. Use lifespan context manager. Works fine but emits DeprecationWarning."},
+      {"endpoint": "backend/.env", "issue": "CORS_ORIGINS env var is defined but never read by server.py — only FRONTEND_URL is used in CORSMiddleware. Dead config."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Settings / Orders error toasts", "issues": ["Toast displays raw exception traceback string (ConnectionError: HTTPSConnectionPool...with full encoded query params) — long, technical, hard to read. Should show short user-friendly text."]}
+    ]
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_magento_profit.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "(Nice-to-have) Sanitize backend error strings returned in test-connection / sync responses so the frontend toast is user-friendly (e.g., short message + console.error for raw details).",
+    "(Nice-to-have) Migrate FastAPI @app.on_event handlers to lifespan context manager.",
+    "(Nice-to-have) Remove unused CORS_ORIGINS from backend/.env or use it."
+  ],
+  "critical_code_review_comments": [
+    "server.py is 638 lines — within tolerable range but approaching split threshold; consider splitting routes/models into modules if it grows further.",
+    "Magento OAuth uses HMAC-SHA256 which Magento 2.4 supports; verified imports OK.",
+    "Secret keep-existing logic (consumer_secret/access_token_secret) works correctly and is properly tested.",
+    "Cookie set with samesite='none', secure=True, httpOnly=True — correct for cross-site preview env. Bearer fallback also works (tested both paths).",
+    "compute_profit is pure & deterministic; profit math verified: revenue=grand_total-tax, total_cost=items_cost+shipping+handling.",
+    "All API responses correctly strip MongoDB _id via projection / .pop().",
+    "All protected endpoints correctly return 401 without auth (verified 9 endpoints)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/__init__.py (new)",
+    "/app/backend/tests/test_magento_profit.py (new)"
+  ],
+  "success_rate": {"backend": "100% (31/31)", "frontend": "100% (all flows pass)"},
+  "test_credentials": "admin@example.com / admin123 (already seeded from backend/.env, verified working)",
+  "seed_data_creation": "Tests insert TEST_ prefixed order/products directly into Mongo for profit-computation verification and clean up via teardown_module.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Backend test suite at /app/backend/tests/test_magento_profit.py covers all major flows. Magento API is mocked (dummy credentials, expects graceful errors). For full end-to-end with a real Magento store, the user needs to provide real OAuth1 credentials. Scheduler is confirmed via code; not directly observed in supervisor logs but startup hook adds the apscheduler job every 15 min."
+}

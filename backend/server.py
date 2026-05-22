@@ -1,89 +1,637 @@
-from fastapi import FastAPI, APIRouter
+"""Magento Orders & Profit Tracker — FastAPI backend."""
 from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
-import os
-import logging
 from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
-import uuid
-from datetime import datetime, timezone
-
 
 ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+load_dotenv(ROOT_DIR / ".env")
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
+import os
+import uuid
+import logging
+import asyncio
+from datetime import datetime, timezone, timedelta
+from typing import List, Optional, Any
+from urllib.parse import urljoin
+
+import bcrypt
+import jwt
+import requests
+from requests_oauthlib import OAuth1
+from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends, Query
+from fastapi.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel, Field, EmailStr
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+# ---------------- Setup ----------------
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+logger = logging.getLogger("magento-profit")
+
+mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+db = client[os.environ["DB_NAME"]]
 
-# Create the main app without a prefix
-app = FastAPI()
+JWT_ALGORITHM = "HS256"
+SETTINGS_ID = "magento_settings"  # singleton key
+SYNC_INTERVAL_MINUTES = int(os.environ.get("SYNC_INTERVAL_MINUTES", "15"))
 
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+app = FastAPI(title="Magento Profit Tracker")
+api = APIRouter(prefix="/api")
+scheduler = AsyncIOScheduler()
 
+# ---------------- Auth helpers ----------------
+def hash_password(p: str) -> str:
+    return bcrypt.hashpw(p.encode(), bcrypt.gensalt()).decode()
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+def verify_password(p: str, h: str) -> bool:
+    try:
+        return bcrypt.checkpw(p.encode(), h.encode())
+    except Exception:
+        return False
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
+def get_jwt_secret() -> str:
+    return os.environ["JWT_SECRET"]
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
+def create_access_token(uid: str, email: str) -> str:
+    payload = {"sub": uid, "email": email, "type": "access",
+               "exp": datetime.now(timezone.utc) + timedelta(hours=12)}
+    return jwt.encode(payload, get_jwt_secret(), algorithm=JWT_ALGORITHM)
+
+async def get_current_user(request: Request) -> dict:
+    token = request.cookies.get("access_token")
+    if not token:
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            token = auth[7:]
+    if not token:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    try:
+        payload = jwt.decode(token, get_jwt_secret(), algorithms=[JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Token expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    user = await db.users.find_one({"id": payload["sub"]}, {"_id": 0, "password_hash": 0})
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found")
+    return user
+
+# ---------------- Models ----------------
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+class UserOut(BaseModel):
+    id: str
+    email: str
+    name: str
+    role: str
+
+class SettingsIn(BaseModel):
+    store_url: str
+    consumer_key: str
+    consumer_secret: Optional[str] = None  # None = keep existing
+    access_token: str
+    access_token_secret: Optional[str] = None  # None = keep existing
+    auto_sync_enabled: bool = True
+
+class SettingsOut(BaseModel):
+    store_url: str = ""
+    consumer_key: str = ""
+    consumer_secret_set: bool = False
+    access_token: str = ""
+    access_token_secret_set: bool = False
+    auto_sync_enabled: bool = True
+    last_sync_at: Optional[str] = None
+    last_sync_status: Optional[str] = None
+    last_sync_message: Optional[str] = None
+
+class OrderItemCostIn(BaseModel):
+    cost_per_unit: float
+
+class OrderCostsIn(BaseModel):
+    shipping_cost: Optional[float] = None
+    handling_cost: Optional[float] = None
+
+class ProductCostIn(BaseModel):
+    default_cost: float
+    name: Optional[str] = None
+
+# ---------------- Magento client ----------------
+def magento_auth(s: dict) -> OAuth1:
+    return OAuth1(
+        s["consumer_key"], s["consumer_secret"],
+        s["access_token"], s["access_token_secret"],
+        signature_method="HMAC-SHA256",
+    )
+
+def magento_get(s: dict, path: str, params: dict | None = None) -> Any:
+    base = s["store_url"].rstrip("/") + "/"
+    url = urljoin(base, path.lstrip("/"))
+    r = requests.get(url, auth=magento_auth(s), params=params or {}, timeout=30)
+    if r.status_code >= 400:
+        raise HTTPException(status_code=502, detail=f"Magento error {r.status_code}: {r.text[:300]}")
+    return r.json()
+
+# ---------------- Sync logic ----------------
+def _f(v, default=0.0):
+    try:
+        return float(v) if v is not None else default
+    except (TypeError, ValueError):
+        return default
+
+async def upsert_product(sku: str, name: str) -> float:
+    if not sku:
+        return 0.0
+    existing = await db.products.find_one({"sku": sku}, {"_id": 0})
+    if existing:
+        if name and existing.get("name") != name:
+            await db.products.update_one({"sku": sku}, {"$set": {"name": name}})
+        return float(existing.get("default_cost", 0.0))
+    await db.products.insert_one({
+        "sku": sku, "name": name or sku, "default_cost": 0.0,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    })
+    return 0.0
+
+async def store_order(m: dict) -> str:
+    """Map a Magento order JSON into our schema and upsert. Returns order id."""
+    entity_id = str(m.get("entity_id"))
+    increment_id = m.get("increment_id") or entity_id
+    existing = await db.orders.find_one({"magento_entity_id": entity_id}, {"_id": 0})
+
+    # Build items (skip configurable parents, prefer simple children — common in Magento)
+    raw_items = m.get("items") or []
+    items_out = []
+    existing_items = {it["item_id"]: it for it in (existing.get("items", []) if existing else [])}
+    for it in raw_items:
+        # skip parent rows if they have children represented by simple sku
+        if it.get("parent_item_id"):
+            # skip child — parent already represents row total. Actually Magento returns both;
+            # configurable parent has product_type "configurable". We keep parent if exists, else simple.
+            continue
+        sku = it.get("sku") or ""
+        name = it.get("name") or sku
+        qty = _f(it.get("qty_ordered"), 0)
+        price = _f(it.get("price"), 0)
+        row_total = _f(it.get("row_total"), qty * price)
+        item_id = str(it.get("item_id"))
+        default_cost = await upsert_product(sku, name)
+        prev = existing_items.get(item_id)
+        cost_per_unit = prev["cost_per_unit"] if prev is not None else default_cost
+        items_out.append({
+            "item_id": item_id,
+            "sku": sku,
+            "name": name,
+            "qty": qty,
+            "price": price,
+            "row_total": row_total,
+            "cost_per_unit": float(cost_per_unit),
+        })
+
+    grand_total = _f(m.get("grand_total"))
+    subtotal = _f(m.get("subtotal"))
+    tax = _f(m.get("tax_amount"))
+    shipping_charged = _f(m.get("shipping_amount"))
+    discount = _f(m.get("discount_amount"))
+    addr = m.get("billing_address") or {}
+    customer_name = (m.get("customer_firstname") or addr.get("firstname") or "") + " " + \
+                    (m.get("customer_lastname") or addr.get("lastname") or "")
+    customer_name = customer_name.strip() or (m.get("customer_email") or "Guest")
+
+    doc = {
+        "magento_entity_id": entity_id,
+        "increment_id": increment_id,
+        "status": m.get("status") or "",
+        "state": m.get("state") or "",
+        "currency": m.get("order_currency_code") or "EUR",
+        "created_at": m.get("created_at") or datetime.now(timezone.utc).isoformat(),
+        "customer_email": m.get("customer_email") or "",
+        "customer_name": customer_name,
+        "subtotal": subtotal,
+        "tax_amount": tax,
+        "shipping_amount_charged": shipping_charged,
+        "discount_amount": discount,
+        "grand_total": grand_total,
+        "items": items_out,
+        "shipping_cost": existing.get("shipping_cost", 0.0) if existing else 0.0,
+        "handling_cost": existing.get("handling_cost", 0.0) if existing else 0.0,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if existing:
+        doc["id"] = existing["id"]
+        await db.orders.update_one({"id": doc["id"]}, {"$set": doc})
+    else:
+        doc["id"] = str(uuid.uuid4())
+        await db.orders.insert_one(doc)
+    return doc["id"]
+
+async def run_sync() -> dict:
+    s = await db.settings.find_one({"id": SETTINGS_ID}, {"_id": 0})
+    if not s or not s.get("store_url") or not s.get("consumer_key"):
+        return {"status": "skipped", "message": "Settings not configured", "count": 0}
+    try:
+        # Pull last 30 days, paginated
+        since = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+        page = 1
+        total_synced = 0
+        while True:
+            params = {
+                "searchCriteria[filterGroups][0][filters][0][field]": "created_at",
+                "searchCriteria[filterGroups][0][filters][0][value]": since,
+                "searchCriteria[filterGroups][0][filters][0][conditionType]": "gteq",
+                "searchCriteria[sortOrders][0][field]": "created_at",
+                "searchCriteria[sortOrders][0][direction]": "DESC",
+                "searchCriteria[pageSize]": 50,
+                "searchCriteria[currentPage]": page,
+            }
+            data = magento_get(s, "/rest/V1/orders", params)
+            items = data.get("items", []) or []
+            for o in items:
+                await store_order(o)
+                total_synced += 1
+            if len(items) < 50:
+                break
+            page += 1
+            if page > 20:
+                break
+        msg = f"Synced {total_synced} orders"
+        await db.settings.update_one({"id": SETTINGS_ID}, {"$set": {
+            "last_sync_at": datetime.now(timezone.utc).isoformat(),
+            "last_sync_status": "success",
+            "last_sync_message": msg,
+        }})
+        logger.info(msg)
+        return {"status": "success", "message": msg, "count": total_synced}
+    except HTTPException as e:
+        err = str(e.detail)[:500]
+        await db.settings.update_one({"id": SETTINGS_ID}, {"$set": {
+            "last_sync_at": datetime.now(timezone.utc).isoformat(),
+            "last_sync_status": "error",
+            "last_sync_message": err,
+        }})
+        return {"status": "error", "message": err, "count": 0}
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"[:500]
+        logger.exception("sync failed")
+        await db.settings.update_one({"id": SETTINGS_ID}, {"$set": {
+            "last_sync_at": datetime.now(timezone.utc).isoformat(),
+            "last_sync_status": "error",
+            "last_sync_message": err,
+        }})
+        return {"status": "error", "message": err, "count": 0}
+
+async def auto_sync_job():
+    s = await db.settings.find_one({"id": SETTINGS_ID}, {"_id": 0})
+    if s and s.get("auto_sync_enabled", True):
+        await run_sync()
+
+# ---------------- Profit computation ----------------
+def compute_profit(o: dict) -> dict:
+    items_cost = sum(float(i.get("cost_per_unit", 0)) * float(i.get("qty", 0)) for i in o.get("items", []))
+    shipping = float(o.get("shipping_cost") or 0)
+    handling = float(o.get("handling_cost") or 0)
+    revenue = float(o.get("grand_total") or 0) - float(o.get("tax_amount") or 0)
+    total_cost = items_cost + shipping + handling
+    profit = revenue - total_cost
+    margin = (profit / revenue * 100) if revenue > 0 else 0
+    return {
+        "items_cost": round(items_cost, 2),
+        "total_cost": round(total_cost, 2),
+        "revenue": round(revenue, 2),
+        "profit": round(profit, 2),
+        "margin_pct": round(margin, 2),
+    }
+
+def order_with_profit(o: dict) -> dict:
+    o.pop("_id", None)
+    o["profit_data"] = compute_profit(o)
+    return o
+
+# ---------------- Auth routes ----------------
+@api.post("/auth/login")
+async def login(body: LoginIn, response: Response):
+    email = body.email.lower().strip()
+    user = await db.users.find_one({"email": email})
+    if not user or not verify_password(body.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    token = create_access_token(user["id"], user["email"])
+    response.set_cookie(key="access_token", value=token, httponly=True, secure=True,
+                        samesite="none", max_age=43200, path="/")
+    return {"id": user["id"], "email": user["email"], "name": user["name"], "role": user["role"], "token": token}
+
+@api.post("/auth/logout")
+async def logout(response: Response, user: dict = Depends(get_current_user)):
+    response.delete_cookie("access_token", path="/")
+    return {"ok": True}
+
+@api.get("/auth/me", response_model=UserOut)
+async def me(user: dict = Depends(get_current_user)):
+    return UserOut(**user)
+
+# ---------------- Settings routes ----------------
+def settings_to_out(s: dict | None) -> SettingsOut:
+    if not s:
+        return SettingsOut()
+    return SettingsOut(
+        store_url=s.get("store_url", ""),
+        consumer_key=s.get("consumer_key", ""),
+        consumer_secret_set=bool(s.get("consumer_secret")),
+        access_token=s.get("access_token", ""),
+        access_token_secret_set=bool(s.get("access_token_secret")),
+        auto_sync_enabled=s.get("auto_sync_enabled", True),
+        last_sync_at=s.get("last_sync_at"),
+        last_sync_status=s.get("last_sync_status"),
+        last_sync_message=s.get("last_sync_message"),
+    )
+
+@api.get("/settings", response_model=SettingsOut)
+async def get_settings(user: dict = Depends(get_current_user)):
+    s = await db.settings.find_one({"id": SETTINGS_ID}, {"_id": 0})
+    return settings_to_out(s)
+
+@api.put("/settings", response_model=SettingsOut)
+async def put_settings(body: SettingsIn, user: dict = Depends(get_current_user)):
+    existing = await db.settings.find_one({"id": SETTINGS_ID}, {"_id": 0}) or {}
+    doc = body.model_dump()
+    # If secret is blank or placeholder, keep existing
+    if not doc.get("consumer_secret") or doc["consumer_secret"] == "__KEEP__":
+        if existing.get("consumer_secret"):
+            doc["consumer_secret"] = existing["consumer_secret"]
+        else:
+            raise HTTPException(status_code=400, detail="Consumer Secret is required")
+    if not doc.get("access_token_secret") or doc["access_token_secret"] == "__KEEP__":
+        if existing.get("access_token_secret"):
+            doc["access_token_secret"] = existing["access_token_secret"]
+        else:
+            raise HTTPException(status_code=400, detail="Access Token Secret is required")
+    doc["id"] = SETTINGS_ID
+    doc["updated_at"] = datetime.now(timezone.utc).isoformat()
+    await db.settings.update_one({"id": SETTINGS_ID}, {"$set": doc}, upsert=True)
+    s = await db.settings.find_one({"id": SETTINGS_ID}, {"_id": 0})
+    return settings_to_out(s)
+
+@api.post("/settings/test-connection")
+async def test_connection(user: dict = Depends(get_current_user)):
+    s = await db.settings.find_one({"id": SETTINGS_ID}, {"_id": 0})
+    if not s:
+        raise HTTPException(status_code=400, detail="No settings saved")
+    try:
+        data = magento_get(s, "/rest/V1/store/storeConfigs")
+        return {"ok": True, "store_count": len(data) if isinstance(data, list) else 1}
+    except HTTPException as e:
+        return {"ok": False, "error": str(e.detail)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+# ---------------- Orders routes ----------------
+@api.post("/orders/sync")
+async def sync_now(user: dict = Depends(get_current_user)):
+    return await run_sync()
+
+@api.get("/orders")
+async def list_orders(
+    user: dict = Depends(get_current_user),
+    status: Optional[str] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = Query(200, le=1000),
+):
+    q: dict = {}
+    if status:
+        q["status"] = status
+    if date_from or date_to:
+        q["created_at"] = {}
+        if date_from:
+            q["created_at"]["$gte"] = date_from
+        if date_to:
+            q["created_at"]["$lte"] = date_to
+    if search:
+        q["$or"] = [
+            {"increment_id": {"$regex": search, "$options": "i"}},
+            {"customer_email": {"$regex": search, "$options": "i"}},
+            {"customer_name": {"$regex": search, "$options": "i"}},
+        ]
+    cursor = db.orders.find(q, {"_id": 0}).sort("created_at", -1).limit(limit)
+    orders = []
+    async for o in cursor:
+        orders.append(order_with_profit(o))
+    return orders
+
+@api.get("/orders/{order_id}")
+async def get_order(order_id: str, user: dict = Depends(get_current_user)):
+    o = await db.orders.find_one({"id": order_id}, {"_id": 0})
+    if not o:
+        raise HTTPException(status_code=404, detail="Order not found")
+    return order_with_profit(o)
+
+@api.patch("/orders/{order_id}")
+async def update_order_costs(order_id: str, body: OrderCostsIn, user: dict = Depends(get_current_user)):
+    update = {}
+    if body.shipping_cost is not None:
+        update["shipping_cost"] = float(body.shipping_cost)
+    if body.handling_cost is not None:
+        update["handling_cost"] = float(body.handling_cost)
+    if not update:
+        raise HTTPException(status_code=400, detail="No fields to update")
+    update["updated_at"] = datetime.now(timezone.utc).isoformat()
+    result = await db.orders.update_one({"id": order_id}, {"$set": update})
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Order not found")
+    o = await db.orders.find_one({"id": order_id}, {"_id": 0})
+    return order_with_profit(o)
+
+@api.patch("/orders/{order_id}/items/{item_id}")
+async def update_item_cost(order_id: str, item_id: str, body: OrderItemCostIn,
+                            apply_to_product: bool = False,
+                            user: dict = Depends(get_current_user)):
+    o = await db.orders.find_one({"id": order_id}, {"_id": 0})
+    if not o:
+        raise HTTPException(status_code=404, detail="Order not found")
+    cost = float(body.cost_per_unit)
+    found_sku = None
+    for it in o.get("items", []):
+        if it["item_id"] == item_id:
+            it["cost_per_unit"] = cost
+            found_sku = it["sku"]
+            break
+    if not found_sku:
+        raise HTTPException(status_code=404, detail="Item not found")
+    await db.orders.update_one({"id": order_id}, {"$set": {
+        "items": o["items"],
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }})
+    if apply_to_product and found_sku:
+        await db.products.update_one({"sku": found_sku}, {"$set": {
+            "default_cost": cost,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }}, upsert=True)
+    return order_with_profit(o)
+
+# ---------------- Products routes ----------------
+@api.get("/products")
+async def list_products(user: dict = Depends(get_current_user), search: Optional[str] = None):
+    q: dict = {}
+    if search:
+        q["$or"] = [
+            {"sku": {"$regex": search, "$options": "i"}},
+            {"name": {"$regex": search, "$options": "i"}},
+        ]
+    products = await db.products.find(q, {"_id": 0}).sort("name", 1).to_list(2000)
+    # add usage count
+    return products
+
+@api.patch("/products/{sku}")
+async def update_product(sku: str, body: ProductCostIn, user: dict = Depends(get_current_user)):
+    update = {"default_cost": float(body.default_cost),
+              "updated_at": datetime.now(timezone.utc).isoformat()}
+    if body.name:
+        update["name"] = body.name
+    result = await db.products.update_one({"sku": sku}, {"$set": update}, upsert=True)
+    _ = result
+    p = await db.products.find_one({"sku": sku}, {"_id": 0})
+    return p
+
+# ---------------- Reports ----------------
+@api.get("/reports/summary")
+async def reports_summary(
+    user: dict = Depends(get_current_user),
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+):
+    q: dict = {}
+    if date_from or date_to:
+        q["created_at"] = {}
+        if date_from:
+            q["created_at"]["$gte"] = date_from
+        if date_to:
+            q["created_at"]["$lte"] = date_to
+    orders = await db.orders.find(q, {"_id": 0}).to_list(10000)
+    total_rev = total_cost = total_profit = total_shipping_cost = total_handling_cost = 0.0
+    for o in orders:
+        p = compute_profit(o)
+        total_rev += p["revenue"]
+        total_cost += p["total_cost"]
+        total_profit += p["profit"]
+        total_shipping_cost += float(o.get("shipping_cost") or 0)
+        total_handling_cost += float(o.get("handling_cost") or 0)
+    avg_margin = (total_profit / total_rev * 100) if total_rev > 0 else 0
+    return {
+        "orders_count": len(orders),
+        "total_revenue": round(total_rev, 2),
+        "total_cost": round(total_cost, 2),
+        "total_profit": round(total_profit, 2),
+        "total_shipping_cost": round(total_shipping_cost, 2),
+        "total_handling_cost": round(total_handling_cost, 2),
+        "avg_margin_pct": round(avg_margin, 2),
+    }
+
+@api.get("/reports/profit-by-date")
+async def profit_by_date(
+    user: dict = Depends(get_current_user),
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+):
+    q: dict = {}
+    if date_from or date_to:
+        q["created_at"] = {}
+        if date_from:
+            q["created_at"]["$gte"] = date_from
+        if date_to:
+            q["created_at"]["$lte"] = date_to
+    orders = await db.orders.find(q, {"_id": 0}).to_list(10000)
+    buckets: dict[str, dict] = {}
+    for o in orders:
+        day = (o.get("created_at") or "")[:10]
+        b = buckets.setdefault(day, {"date": day, "revenue": 0, "cost": 0, "profit": 0, "shipping": 0, "orders": 0})
+        p = compute_profit(o)
+        b["revenue"] += p["revenue"]
+        b["cost"] += p["total_cost"]
+        b["profit"] += p["profit"]
+        b["shipping"] += float(o.get("shipping_cost") or 0)
+        b["orders"] += 1
+    rows = sorted(buckets.values(), key=lambda x: x["date"])
+    for r in rows:
+        for k in ("revenue", "cost", "profit", "shipping"):
+            r[k] = round(r[k], 2)
+    return rows
+
+@api.get("/reports/top-products")
+async def top_products(user: dict = Depends(get_current_user), limit: int = 10):
+    orders = await db.orders.find({}, {"_id": 0, "items": 1}).to_list(10000)
+    agg: dict[str, dict] = {}
+    for o in orders:
+        for it in o.get("items", []):
+            sku = it.get("sku") or "?"
+            a = agg.setdefault(sku, {"sku": sku, "name": it.get("name", sku), "qty": 0, "revenue": 0, "cost": 0, "profit": 0})
+            qty = float(it.get("qty", 0))
+            price = float(it.get("price", 0))
+            cost = float(it.get("cost_per_unit", 0))
+            a["qty"] += qty
+            a["revenue"] += qty * price
+            a["cost"] += qty * cost
+            a["profit"] += qty * (price - cost)
+    rows = sorted(agg.values(), key=lambda x: x["profit"], reverse=True)[:limit]
+    for r in rows:
+        for k in ("revenue", "cost", "profit"):
+            r[k] = round(r[k], 2)
+    return rows
+
+@api.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"service": "magento-profit-tracker", "status": "ok"}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
-
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
-
-# Include the router in the main app
-app.include_router(api_router)
+# ---------------- Startup ----------------
+app.include_router(api)
 
 app.add_middleware(
     CORSMiddleware,
+    allow_origins=[os.environ.get("FRONTEND_URL", "http://localhost:3000")],
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
+async def seed_admin():
+    admin_email = os.environ.get("ADMIN_EMAIL", "admin@example.com").lower().strip()
+    admin_password = os.environ.get("ADMIN_PASSWORD", "admin123")
+    existing = await db.users.find_one({"email": admin_email})
+    if existing is None:
+        await db.users.insert_one({
+            "id": str(uuid.uuid4()),
+            "email": admin_email,
+            "password_hash": hash_password(admin_password),
+            "name": "Admin",
+            "role": "admin",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+        logger.info("Admin seeded: %s", admin_email)
+    elif not verify_password(admin_password, existing["password_hash"]):
+        await db.users.update_one({"email": admin_email}, {"$set": {
+            "password_hash": hash_password(admin_password)
+        }})
+        logger.info("Admin password updated for %s", admin_email)
+
+@app.on_event("startup")
+async def on_startup():
+    await db.users.create_index("email", unique=True)
+    await db.orders.create_index("magento_entity_id", unique=True)
+    await db.orders.create_index("created_at")
+    await db.products.create_index("sku", unique=True)
+    await db.settings.create_index("id", unique=True)
+    await seed_admin()
+    # schedule
+    scheduler.add_job(auto_sync_job, "interval", minutes=SYNC_INTERVAL_MINUTES, id="auto_sync",
+                       max_instances=1, coalesce=True)
+    scheduler.start()
+    logger.info("Scheduler started (every %s min)", SYNC_INTERVAL_MINUTES)
 
 @app.on_event("shutdown")
-async def shutdown_db_client():
+async def on_shutdown():
+    try:
+        scheduler.shutdown(wait=False)
+    except Exception:
+        pass
     client.close()
