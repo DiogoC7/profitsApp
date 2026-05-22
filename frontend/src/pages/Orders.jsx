@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import api, { eur, fmtDate } from "@/lib/api";
 import { Card } from "@/components/ui/card";
@@ -11,7 +11,11 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import {
-  RefreshCw, Search, ArrowUpRight, Loader2, ArrowUp, ArrowDown, ArrowUpDown, Globe, ShoppingBag, X,
+  Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
+} from "@/components/ui/dialog";
+import {
+  RefreshCw, Search, ArrowUpRight, Loader2, ArrowUp, ArrowDown, ArrowUpDown,
+  Globe, ShoppingBag, X, Upload, FileText, Package,
 } from "lucide-react";
 import { toast } from "sonner";
 

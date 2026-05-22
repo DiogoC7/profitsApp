@@ -17,7 +17,7 @@ import bcrypt
 import jwt
 import requests
 from requests_oauthlib import OAuth1
-from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends, Query
+from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends, Query, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field, EmailStr
@@ -119,6 +119,10 @@ class SettingsOut(BaseModel):
     last_mirakl_sync_at: Optional[str] = None
     last_mirakl_sync_status: Optional[str] = None
     last_mirakl_sync_message: Optional[str] = None
+    last_amazon_import_at: Optional[str] = None
+    last_amazon_import_status: Optional[str] = None
+    last_amazon_import_message: Optional[str] = None
+    last_amazon_import_filename: Optional[str] = None
 
 class OrderItemCostIn(BaseModel):
     cost_per_unit: float
@@ -497,6 +501,151 @@ async def run_mirakl_sync() -> dict:
         }})
         return {"status": "error", "message": err, "count": 0}
 
+# ---------------- Amazon flat-file import ----------------
+def _parse_amazon_tsv(text: str) -> list[dict]:
+    """Parse the Amazon Order Reports flat-file (TSV). Group rows by amazon-order-id."""
+    import csv
+    import io
+    reader = csv.DictReader(io.StringIO(text), delimiter="\t")
+    # Normalize headers (Amazon sometimes has trailing spaces on the last column)
+    if reader.fieldnames:
+        reader.fieldnames = [(h or "").strip() for h in reader.fieldnames]
+    grouped: dict[str, list[dict]] = {}
+    for row in reader:
+        oid = (row.get("amazon-order-id") or "").strip()
+        if not oid:
+            continue
+        grouped.setdefault(oid, []).append(row)
+    return [{"order_id": k, "rows": v} for k, v in grouped.items()]
+
+async def _store_amazon_order(group: dict) -> str:
+    order_id = group["order_id"]
+    rows = group["rows"]
+    if not rows:
+        return ""
+    existing = await db.orders.find_one(
+        {"source": "amazon", "source_order_id": order_id}, {"_id": 0}
+    )
+    head = rows[0]
+    currency = (head.get("currency") or "EUR").strip() or "EUR"
+    sales_channel = (head.get("sales-channel") or "Amazon").strip()
+    status = (head.get("order-status") or "").strip().lower()
+    # Map Amazon statuses to our canonical set
+    status_map = {"cancelled": "canceled", "canceled": "canceled", "shipped": "complete",
+                  "pending": "pending", "unshipped": "processing", "partiallyshipped": "processing"}
+    status_norm = status_map.get(status, status)
+
+    items_out = []
+    existing_items = {it["item_id"]: it for it in (existing.get("items", []) if existing else [])}
+    grand_total = subtotal = tax_total = shipping_total = discount_total = 0.0
+    purchase_date = head.get("purchase-date") or ""
+    for r in rows:
+        sku = (r.get("sku") or r.get("asin") or "").strip()
+        name = (r.get("product-name") or sku).strip()
+        qty = _f(r.get("quantity"), 0) or 1.0
+        item_price_total = _f(r.get("item-price"), 0)  # line total in Amazon reports
+        unit_price = item_price_total / qty if qty else 0.0
+        item_tax = _f(r.get("item-tax"), 0)
+        ship_price = _f(r.get("shipping-price"), 0)
+        ship_tax = _f(r.get("shipping-tax"), 0)
+        gift_price = _f(r.get("gift-wrap-price"), 0)
+        gift_tax = _f(r.get("gift-wrap-tax"), 0)
+        item_disc = _f(r.get("item-promotion-discount"), 0)
+        ship_disc = _f(r.get("ship-promotion-discount"), 0)
+
+        item_id = (r.get("order-item-id") or f"{order_id}-{sku}").strip()
+        default_cost = await upsert_product(sku, name) if sku else 0.0
+        prev = existing_items.get(item_id)
+        cost_per_unit = prev["cost_per_unit"] if prev is not None else default_cost
+
+        items_out.append({
+            "item_id": item_id,
+            "sku": sku,
+            "name": name,
+            "qty": qty,
+            "price": round(unit_price, 4),
+            "row_total": round(item_price_total, 2),
+            "cost_per_unit": float(cost_per_unit),
+        })
+
+        subtotal += item_price_total
+        tax_total += item_tax + ship_tax + gift_tax
+        shipping_total += ship_price
+        discount_total += item_disc + ship_disc
+        grand_total += item_price_total + item_tax + ship_price + ship_tax + gift_price + gift_tax - item_disc - ship_disc
+
+    ship_city = (head.get("ship-city") or "").strip()
+    ship_country = (head.get("ship-country") or "").strip()
+    customer_name = f"Amazon buyer · {ship_city}, {ship_country}".strip(" ·,")
+    if not customer_name or customer_name == "Amazon buyer":
+        customer_name = "Amazon buyer"
+
+    doc = {
+        "source": "amazon",
+        "source_order_id": order_id,
+        "source_label": sales_channel,  # e.g. "Amazon.fr"
+        "increment_id": order_id,
+        "status": status_norm,
+        "state": head.get("order-status") or "",
+        "currency": currency,
+        "created_at": purchase_date or datetime.now(timezone.utc).isoformat(),
+        "customer_email": "",
+        "customer_name": customer_name,
+        "subtotal": round(subtotal, 2),
+        "tax_amount": round(tax_total, 2),
+        "shipping_amount_charged": round(shipping_total, 2),
+        "discount_amount": round(discount_total, 2),
+        "grand_total": round(grand_total, 2),
+        "items": items_out,
+        "shipping_cost": existing.get("shipping_cost", 0.0) if existing else 0.0,
+        "handling_cost": existing.get("handling_cost", 0.0) if existing else 0.0,
+        "marketplace_commission": existing.get("marketplace_commission", 0.0) if existing else 0.0,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if existing:
+        doc["id"] = existing["id"]
+        await db.orders.update_one({"id": doc["id"]}, {"$set": doc})
+        return "updated"
+    else:
+        doc["id"] = str(uuid.uuid4())
+        await db.orders.insert_one(doc)
+        return "inserted"
+
+async def run_amazon_import(text: str, filename: str = "") -> dict:
+    try:
+        groups = _parse_amazon_tsv(text)
+        if not groups:
+            raise HTTPException(status_code=400,
+                detail="No orders found in the file. Make sure it is a tab-separated Amazon Order Report.")
+        inserted = updated = 0
+        for g in groups:
+            result = await _store_amazon_order(g)
+            if result == "inserted":
+                inserted += 1
+            elif result == "updated":
+                updated += 1
+        msg = f"Imported {inserted} new, updated {updated} existing"
+        await db.settings.update_one({"id": SETTINGS_ID}, {"$set": {
+            "last_amazon_import_at": datetime.now(timezone.utc).isoformat(),
+            "last_amazon_import_status": "success",
+            "last_amazon_import_message": msg,
+            "last_amazon_import_filename": filename,
+        }}, upsert=True)
+        return {"status": "success", "inserted": inserted, "updated": updated,
+                "total": inserted + updated, "message": msg}
+    except HTTPException:
+        raise
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"[:500]
+        logger.exception("amazon import failed")
+        await db.settings.update_one({"id": SETTINGS_ID}, {"$set": {
+            "last_amazon_import_at": datetime.now(timezone.utc).isoformat(),
+            "last_amazon_import_status": "error",
+            "last_amazon_import_message": err,
+            "last_amazon_import_filename": filename,
+        }}, upsert=True)
+        raise HTTPException(status_code=400, detail=err)
+
 # ---------------- Profit computation ----------------
 def compute_profit(o: dict) -> dict:
     items_cost = sum(float(i.get("cost_per_unit", 0)) * float(i.get("qty", 0)) for i in o.get("items", []))
@@ -564,6 +713,10 @@ def settings_to_out(s: dict | None) -> SettingsOut:
         last_mirakl_sync_at=s.get("last_mirakl_sync_at"),
         last_mirakl_sync_status=s.get("last_mirakl_sync_status"),
         last_mirakl_sync_message=s.get("last_mirakl_sync_message"),
+        last_amazon_import_at=s.get("last_amazon_import_at"),
+        last_amazon_import_status=s.get("last_amazon_import_status"),
+        last_amazon_import_message=s.get("last_amazon_import_message"),
+        last_amazon_import_filename=s.get("last_amazon_import_filename"),
     )
 
 @api.get("/settings", response_model=SettingsOut)
@@ -644,6 +797,20 @@ async def sync_all(user: dict = Depends(get_current_user)):
     if s.get("mirakl_enabled"):
         out["mirakl"] = await run_mirakl_sync()
     return out
+
+@api.post("/orders/import-amazon")
+async def import_amazon(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
+    if not file:
+        raise HTTPException(status_code=400, detail="No file uploaded")
+    raw = await file.read()
+    if len(raw) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="File too large (max 20 MB)")
+    # Amazon flat files are typically UTF-8; fall back to latin-1
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1", errors="replace")
+    return await run_amazon_import(text, filename=file.filename or "")
 
 @api.get("/orders")
 async def list_orders(
