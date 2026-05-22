@@ -1,0 +1,108 @@
+{
+  "project_name": "Magento Order & Profit Analytics Dashboard",
+  "theme": "Light",
+  "archetype": "Archetype 4: Swiss & High-Contrast",
+  "rationale": "As an admin-focused financial tool processing order costs, shipping, and margins, clarity and truth are paramount. The interface uses a stark, high-contrast monochrome base to ensure data density is legible, while color is strictly reserved for status (profit vs. cost) and primary actions.",
+  "colors": {
+    "background": "#FDFDFD",
+    "surface": "#FFFFFF",
+    "surface_hover": "#F4F4F5",
+    "text_primary": "#09090B",
+    "text_secondary": "#52525B",
+    "text_muted": "#A1A1AA",
+    "border": "#E4E4E7",
+    "primary": "#09090B",
+    "primary_foreground": "#FFFFFF",
+    "accent_profit": "#059669",
+    "accent_profit_bg": "#D1FAE5",
+    "accent_cost": "#DC2626",
+    "accent_cost_bg": "#FEE2E2",
+    "accent_warning": "#D97706",
+    "accent_warning_bg": "#FEF3C7"
+  },
+  "typography": {
+    "font_families": {
+      "headings": "Cabinet Grotesk, sans-serif",
+      "body": "IBM Plex Sans, sans-serif",
+      "mono_data": "JetBrains Mono, monospace"
+    },
+    "scale": {
+      "h1": "text-4xl tracking-tight font-bold",
+      "h2": "text-2xl tracking-tight font-semibold",
+      "h3": "text-xl tracking-tight font-medium",
+      "h4": "text-lg font-medium",
+      "body": "text-sm",
+      "small_labels": "text-xs tracking-[0.05em] uppercase font-semibold",
+      "financial_data": "text-sm font-mono tracking-tight"
+    }
+  },
+  "spacing_and_layout": {
+    "philosophy": "Control Room Grid Protocol. Dense, functional, optimized for scanability and rapid data entry. Every pixel utilized.",
+    "container": "max-w-[1600px] mx-auto",
+    "grid_dashboard": "grid grid-cols-1 md:grid-cols-3 lg:grid-cols-4 gap-6",
+    "card_padding": "p-6",
+    "table_density": "py-2 px-3",
+    "alignment": {
+      "text": "left-aligned",
+      "numbers_and_currency": "right-aligned for decimal scanability",
+      "headers": "match column data alignment"
+    }
+  },
+  "surface_styles": {
+    "cards": "bg-white border border-zinc-200 rounded-lg shadow-sm hover:shadow-md transition-shadow duration-200",
+    "inputs": "bg-white border border-zinc-300 rounded-md focus:ring-2 focus:ring-zinc-900 focus:border-transparent",
+    "tables": "border-collapse w-full text-sm",
+    "header": "sticky top-0 z-50 bg-white/80 backdrop-blur-xl border-b border-zinc-200"
+  },
+  "motion_and_interactions": {
+    "buttons": "hover:bg-zinc-800 active:scale-[0.98] transition-all duration-200",
+    "table_rows": "hover:bg-zinc-50 transition-colors duration-150",
+    "inputs": "transition-all duration-200"
+  },
+  "icons": {
+    "library": "lucide-react",
+    "stroke_width": 1.5,
+    "size": "w-4 h-4 for inline, w-5 h-5 for sidebar menus"
+  },
+  "components_instructions": {
+    "tables": "Use Shadcn Table. Zebra striping is disabled; rely on row hover states and strict border-b. Right-align all currency/number columns.",
+    "forms": "Use Shadcn Forms/Inputs. Group editable fields (cost, shipping, handling) clearly. Ensure they trigger an update on blur or have a save button.",
+    "charts": "Use Shadcn Charts (Recharts). Line charts for profit over time. Bar charts for top products. Keep axes clean, no grid overload. Colors should match profit (green) and cost (red).",
+    "badges": "Use Shadcn Badges for Order Status (Pending, Completed, Canceled)."
+  },
+  "media_urls": {
+    "login_hero_abstract": {
+      "url": "https://images.unsplash.com/photo-1482053450283-3e0b78b09a70?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA2MDV8MHwxfHNlYXJjaHwxfHxhYnN0cmFjdCUyMGdlb21ldHJ5JTIwd2hpdGUlMjBtb25vY2hyb21lJTIwYXJjaGl0ZWN0dXJhbHxlbnwwfHx8fDE3Nzk0NDA1ODF8MA&ixlib=rb-4.1.0&q=85",
+      "description": "White abstract architectural geometry used as a subtle background for the admin login screen.",
+      "usage": "Login screen left pane or full background with a white/90 overlay."
+    }
+  },
+  "data_testid_guidelines": {
+    "requirement": "All interactive elements MUST have role-based data-testid attributes.",
+    "examples": [
+      "login-form-submit-button",
+      "dashboard-sync-orders-button",
+      "order-table-row-{id}",
+      "order-detail-edit-shipping-input",
+      "settings-api-save-button"
+    ]
+  },
+  "page_structures": {
+    "login": "Split screen or centered card. Clean logo placeholder. Minimalist email/password form for admin access.",
+    "dashboard": "Top row: 4 KPI cards (Total Revenue, Total Cost, Total Profit, Avg Margin). Middle row: 2 span Chart (Profit over 30 days) + 1 span List (Recent Syncs).",
+    "orders_list": "Full width data table. Filters for Date Range and Status in a top toolbar. 'Sync Now' CTA on top right.",
+    "order_detail": "Bento layout. Left col (span 2): Customer Info + Line Items Table (with editable 'Cost per Unit' input fields). Right col (span 1): Financial Summary card (Subtotal, Shipping Cost input, Handling Cost input, Final Profit calculation).",
+    "products_master": "Table listing all known SKUs. Columns: Product Name, SKU, Default Cost (Editable). Updating this affects future orders.",
+    "reports": "Grid of charts. 'Profit by Date' (Line), 'Shipping Costs' (Bar), 'Top 10 Products by Profit' (Horizontal Bar).",
+    "settings": "Form layout constrained to max-w-2xl. Fields for Magento credentials. Action row at bottom with 'Test Connection' and 'Save' buttons."
+  },
+  "instructions_to_main_agent": [
+    "Install required fonts: Cabinet Grotesk (headings) and JetBrains Mono (financial data). Fallback to standard sans/mono if unavailable in standard packages.",
+    "Implement the layout with Shadcn UI, strictly adhering to the 'Light Theme' and high-contrast monochrome color palette provided.",
+    "Ensure all currency values are displayed with the € symbol and formatted to 2 decimal places.",
+    "For the Orders and Products tables, make sure the editable inputs for cost/shipping/handling are clear (perhaps a subtle border or gray background) so the user knows they are editable.",
+    "Do not use generic 'Inter' for headings. Follow the typography object exactly.",
+    "The login page should use the provided image as an accent.",
+    "Ensure the layout is responsive but prioritize desktop viewports as this is a complex admin dashboard."
+  ]
+}
