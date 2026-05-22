@@ -17,6 +17,10 @@ export default function Settings() {
     access_token_secret: "",
     auto_sync_enabled: true,
     signature_method: "HMAC-SHA1",
+    mirakl_enabled: false,
+    mirakl_base_url: "",
+    mirakl_api_key: "",
+    mirakl_label: "Worten",
   });
   const [meta, setMeta] = useState({});
   const [loading, setLoading] = useState(true);
@@ -35,15 +39,23 @@ export default function Settings() {
         access_token: data.access_token || "",
         auto_sync_enabled: data.auto_sync_enabled ?? true,
         signature_method: data.signature_method || "HMAC-SHA1",
+        mirakl_enabled: data.mirakl_enabled ?? false,
+        mirakl_base_url: data.mirakl_base_url || "",
+        mirakl_label: data.mirakl_label || "Worten",
         consumer_secret: "",
         access_token_secret: "",
+        mirakl_api_key: "",
       }));
       setMeta({
         consumer_secret_set: data.consumer_secret_set,
         access_token_secret_set: data.access_token_secret_set,
+        mirakl_api_key_set: data.mirakl_api_key_set,
         last_sync_at: data.last_sync_at,
         last_sync_status: data.last_sync_status,
         last_sync_message: data.last_sync_message,
+        last_mirakl_sync_at: data.last_mirakl_sync_at,
+        last_mirakl_sync_status: data.last_mirakl_sync_status,
+        last_mirakl_sync_message: data.last_mirakl_sync_message,
       });
     } finally {
       setLoading(false);
@@ -72,6 +84,7 @@ export default function Settings() {
       // Fill blanks with placeholder (backend Model needs them). We'll re-fetch existing.
       if (!payload.consumer_secret) payload.consumer_secret = "__KEEP__";
       if (!payload.access_token_secret) payload.access_token_secret = "__KEEP__";
+      if (!payload.mirakl_api_key) payload.mirakl_api_key = "__KEEP__";
       await api.put("/settings", payload);
       toast.success("Settings saved");
       await load();
@@ -232,6 +245,83 @@ export default function Settings() {
               ) : (
                 <div className="flex items-start gap-2"><AlertCircle className="w-4 h-4 mt-0.5" /> {testResult.error || "Connection failed"}</div>
               )}
+            </div>
+          )}
+        </Card>
+
+        {/* Mirakl marketplace */}
+        <Card className="p-6 border-zinc-200 shadow-none mt-6 space-y-5" data-testid="mirakl-settings-card">
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <div className="label-tiny">Marketplace (Mirakl)</div>
+              <h2 className="font-display text-xl font-semibold mt-1">Worten / Mirakl integration</h2>
+              <p className="text-sm text-zinc-500 mt-1 max-w-xl">
+                Import your marketplace orders via the Mirakl Seller API. Get your API key from the
+                Worten Seller Center → Settings → API. Marketplace commission (when returned by the
+                API) is automatically deducted from order profit.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-zinc-500">Enabled</span>
+              <Switch
+                data-testid="settings-mirakl-enabled-switch"
+                checked={form.mirakl_enabled}
+                onCheckedChange={(v) => setForm({ ...form, mirakl_enabled: v })}
+              />
+            </div>
+          </div>
+
+          <div className="grid md:grid-cols-2 gap-5">
+            <div>
+              <Label className="label-tiny">Mirakl API base URL</Label>
+              <Input
+                data-testid="settings-mirakl-base-url-input"
+                value={form.mirakl_base_url}
+                onChange={(e) => setForm({ ...form, mirakl_base_url: e.target.value })}
+                placeholder="https://marketplace.worten.com"
+                className="mt-1.5"
+                disabled={!form.mirakl_enabled}
+              />
+              <div className="text-xs text-zinc-500 mt-1">Without trailing path. We call /api/orders.</div>
+            </div>
+            <div>
+              <Label className="label-tiny">Marketplace label</Label>
+              <Input
+                data-testid="settings-mirakl-label-input"
+                value={form.mirakl_label}
+                onChange={(e) => setForm({ ...form, mirakl_label: e.target.value })}
+                placeholder="Worten"
+                className="mt-1.5"
+                disabled={!form.mirakl_enabled}
+              />
+              <div className="text-xs text-zinc-500 mt-1">Shown as the order origin badge.</div>
+            </div>
+            <div className="md:col-span-2">
+              <Label className="label-tiny">
+                API key{" "}
+                {meta.mirakl_api_key_set && (
+                  <span className="text-zinc-400 normal-case font-normal">(saved — leave blank to keep)</span>
+                )}
+              </Label>
+              <Input
+                data-testid="settings-mirakl-api-key-input"
+                type="password"
+                value={form.mirakl_api_key}
+                onChange={(e) => setForm({ ...form, mirakl_api_key: e.target.value })}
+                placeholder={meta.mirakl_api_key_set ? "••••••••••••••••" : "Paste your Mirakl API key"}
+                className="mt-1.5 font-mono-data"
+                disabled={!form.mirakl_enabled}
+              />
+            </div>
+          </div>
+
+          {meta.last_mirakl_sync_at && (
+            <div className="text-xs text-zinc-500 pt-2 border-t border-zinc-200">
+              Last Mirakl sync: {fmtDate(meta.last_mirakl_sync_at)} —{" "}
+              <span className={meta.last_mirakl_sync_status === "success" ? "text-[var(--profit)]" : "text-[var(--cost)]"}>
+                {meta.last_mirakl_sync_status}
+              </span>
+              {meta.last_mirakl_sync_message && <span> · {meta.last_mirakl_sync_message}</span>}
             </div>
           )}
         </Card>

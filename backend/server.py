@@ -95,6 +95,11 @@ class SettingsIn(BaseModel):
     access_token_secret: Optional[str] = None  # None = keep existing
     auto_sync_enabled: bool = True
     signature_method: str = "HMAC-SHA1"
+    # Mirakl marketplace (Worten)
+    mirakl_enabled: bool = False
+    mirakl_base_url: Optional[str] = ""
+    mirakl_api_key: Optional[str] = None  # None = keep existing
+    mirakl_label: Optional[str] = "Worten"
 
 class SettingsOut(BaseModel):
     store_url: str = ""
@@ -104,9 +109,16 @@ class SettingsOut(BaseModel):
     access_token_secret_set: bool = False
     auto_sync_enabled: bool = True
     signature_method: str = "HMAC-SHA1"
+    mirakl_enabled: bool = False
+    mirakl_base_url: str = ""
+    mirakl_api_key_set: bool = False
+    mirakl_label: str = "Worten"
     last_sync_at: Optional[str] = None
     last_sync_status: Optional[str] = None
     last_sync_message: Optional[str] = None
+    last_mirakl_sync_at: Optional[str] = None
+    last_mirakl_sync_status: Optional[str] = None
+    last_mirakl_sync_message: Optional[str] = None
 
 class OrderItemCostIn(BaseModel):
     cost_per_unit: float
@@ -187,7 +199,12 @@ async def store_order(m: dict) -> str:
     """Map a Magento order JSON into our schema and upsert. Returns order id."""
     entity_id = str(m.get("entity_id"))
     increment_id = m.get("increment_id") or entity_id
-    existing = await db.orders.find_one({"magento_entity_id": entity_id}, {"_id": 0})
+    existing = await db.orders.find_one(
+        {"source": "magento", "source_order_id": entity_id}, {"_id": 0}
+    )
+    if not existing:
+        # Backwards compat: orders synced before source field existed
+        existing = await db.orders.find_one({"magento_entity_id": entity_id}, {"_id": 0})
 
     # Build items (skip configurable parents, prefer simple children — common in Magento)
     raw_items = m.get("items") or []
@@ -229,7 +246,10 @@ async def store_order(m: dict) -> str:
     customer_name = customer_name.strip() or (m.get("customer_email") or "Guest")
 
     doc = {
-        "magento_entity_id": entity_id,
+        "source": "magento",
+        "source_order_id": entity_id,
+        "source_label": "Site",
+        "magento_entity_id": entity_id,  # legacy field
         "increment_id": increment_id,
         "status": m.get("status") or "",
         "state": m.get("state") or "",
@@ -245,6 +265,7 @@ async def store_order(m: dict) -> str:
         "items": items_out,
         "shipping_cost": existing.get("shipping_cost", 0.0) if existing else 0.0,
         "handling_cost": existing.get("handling_cost", 0.0) if existing else 0.0,
+        "marketplace_commission": 0.0,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     if existing:
@@ -312,20 +333,183 @@ async def run_sync() -> dict:
 
 async def auto_sync_job():
     s = await db.settings.find_one({"id": SETTINGS_ID}, {"_id": 0})
-    if s and s.get("auto_sync_enabled", True):
+    if not s:
+        return
+    if s.get("auto_sync_enabled", True):
         await run_sync()
+    if s.get("mirakl_enabled") and s.get("mirakl_base_url") and s.get("mirakl_api_key"):
+        await run_mirakl_sync()
+
+# ---------------- Mirakl (Worten) integration ----------------
+def mirakl_get(s: dict, path: str, params: dict | None = None) -> Any:
+    base = (s.get("mirakl_base_url") or "").rstrip("/") + "/"
+    url = urljoin(base, path.lstrip("/"))
+    if params:
+        from urllib.parse import urlencode
+        url = url + ("&" if "?" in url else "?") + urlencode(params)
+    headers = {
+        "Authorization": s["mirakl_api_key"],
+        "Accept": "application/json",
+    }
+    try:
+        r = requests.get(url, headers=headers, timeout=30)
+    except requests.exceptions.ConnectionError:
+        raise HTTPException(status_code=502, detail="Could not reach the Mirakl API URL")
+    except requests.exceptions.Timeout:
+        raise HTTPException(status_code=504, detail="Mirakl API timed out")
+    except requests.exceptions.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"Mirakl request failed: {type(e).__name__}")
+    if r.status_code in (401, 403):
+        raise HTTPException(status_code=502, detail=f"Mirakl auth rejected ({r.status_code}). Check your API key.")
+    if r.status_code >= 400:
+        try:
+            msg = r.json().get("message") or r.text[:200]
+        except Exception:
+            msg = r.text[:200]
+        raise HTTPException(status_code=502, detail=f"Mirakl error {r.status_code}: {msg}")
+    return r.json()
+
+async def store_mirakl_order(o: dict, label: str = "Worten") -> str:
+    """Map a Mirakl order to our schema and upsert."""
+    order_id = str(o.get("order_id") or o.get("commercial_id") or "")
+    if not order_id:
+        return ""
+    existing = await db.orders.find_one(
+        {"source": "mirakl", "source_order_id": order_id}, {"_id": 0}
+    )
+
+    lines = o.get("order_lines") or []
+    items_out = []
+    existing_items = {it["item_id"]: it for it in (existing.get("items", []) if existing else [])}
+    for ln in lines:
+        sku = ln.get("offer_sku") or ln.get("product_sku") or ln.get("sku") or ""
+        name = ln.get("product_title") or ln.get("offer_title") or sku
+        qty = _f(ln.get("quantity"), 0)
+        price = _f(ln.get("price_unit") or ln.get("price"), 0)
+        row_total = _f(ln.get("total_price"), qty * price)
+        item_id = str(ln.get("order_line_id") or f"{order_id}-{sku}")
+        default_cost = await upsert_product(sku, name)
+        prev = existing_items.get(item_id)
+        cost_per_unit = prev["cost_per_unit"] if prev is not None else default_cost
+        items_out.append({
+            "item_id": item_id,
+            "sku": sku,
+            "name": name,
+            "qty": qty,
+            "price": price,
+            "row_total": row_total,
+            "cost_per_unit": float(cost_per_unit),
+        })
+
+    grand_total = _f(o.get("total_price"))
+    subtotal = _f(o.get("total_price")) - _f(o.get("shipping_price"))
+    shipping_charged = _f(o.get("shipping_price"))
+    tax = _f(o.get("order_tax_amount"))
+    # Mirakl commission — total marketplace fees deducted from the seller's payout
+    commission = _f(o.get("total_commission"))
+    if not commission:
+        commission = sum(_f(ln.get("commission_fee"), 0) for ln in lines)
+
+    cust = o.get("customer") or {}
+    customer_email = cust.get("email") or ""
+    customer_name = (cust.get("firstname", "") + " " + cust.get("lastname", "")).strip() or customer_email or "Marketplace customer"
+
+    doc = {
+        "source": "mirakl",
+        "source_order_id": order_id,
+        "source_label": label,
+        "increment_id": order_id,
+        "status": (o.get("state_code") or o.get("order_state") or "").lower(),
+        "state": o.get("order_state") or "",
+        "currency": o.get("currency_iso_code") or "EUR",
+        "created_at": o.get("created_date") or o.get("acceptance_decision_date") or datetime.now(timezone.utc).isoformat(),
+        "customer_email": customer_email,
+        "customer_name": customer_name,
+        "subtotal": subtotal,
+        "tax_amount": tax,
+        "shipping_amount_charged": shipping_charged,
+        "discount_amount": 0.0,
+        "grand_total": grand_total,
+        "items": items_out,
+        "shipping_cost": existing.get("shipping_cost", 0.0) if existing else 0.0,
+        "handling_cost": existing.get("handling_cost", 0.0) if existing else 0.0,
+        "marketplace_commission": commission,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if existing:
+        doc["id"] = existing["id"]
+        await db.orders.update_one({"id": doc["id"]}, {"$set": doc})
+    else:
+        doc["id"] = str(uuid.uuid4())
+        await db.orders.insert_one(doc)
+    return doc["id"]
+
+async def run_mirakl_sync() -> dict:
+    s = await db.settings.find_one({"id": SETTINGS_ID}, {"_id": 0})
+    if not s or not s.get("mirakl_enabled") or not s.get("mirakl_base_url") or not s.get("mirakl_api_key"):
+        return {"status": "skipped", "message": "Mirakl not configured", "count": 0}
+    label = s.get("mirakl_label") or "Worten"
+    try:
+        since = (datetime.now(timezone.utc) - timedelta(days=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        total_synced = 0
+        offset = 0
+        page_size = 100
+        while True:
+            params = {
+                "start_update_date": since,
+                "max": page_size,
+                "offset": offset,
+                "order_references_only": "false",
+            }
+            data = mirakl_get(s, "/api/orders", params)
+            orders = data.get("orders") or []
+            for o in orders:
+                await store_mirakl_order(o, label=label)
+                total_synced += 1
+            if len(orders) < page_size:
+                break
+            offset += page_size
+            if offset > 5000:
+                break
+        msg = f"Synced {total_synced} {label} orders"
+        await db.settings.update_one({"id": SETTINGS_ID}, {"$set": {
+            "last_mirakl_sync_at": datetime.now(timezone.utc).isoformat(),
+            "last_mirakl_sync_status": "success",
+            "last_mirakl_sync_message": msg,
+        }})
+        logger.info(msg)
+        return {"status": "success", "message": msg, "count": total_synced}
+    except HTTPException as e:
+        err = str(e.detail)[:500]
+        await db.settings.update_one({"id": SETTINGS_ID}, {"$set": {
+            "last_mirakl_sync_at": datetime.now(timezone.utc).isoformat(),
+            "last_mirakl_sync_status": "error",
+            "last_mirakl_sync_message": err,
+        }})
+        return {"status": "error", "message": err, "count": 0}
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"[:500]
+        logger.exception("mirakl sync failed")
+        await db.settings.update_one({"id": SETTINGS_ID}, {"$set": {
+            "last_mirakl_sync_at": datetime.now(timezone.utc).isoformat(),
+            "last_mirakl_sync_status": "error",
+            "last_mirakl_sync_message": err,
+        }})
+        return {"status": "error", "message": err, "count": 0}
 
 # ---------------- Profit computation ----------------
 def compute_profit(o: dict) -> dict:
     items_cost = sum(float(i.get("cost_per_unit", 0)) * float(i.get("qty", 0)) for i in o.get("items", []))
     shipping = float(o.get("shipping_cost") or 0)
     handling = float(o.get("handling_cost") or 0)
+    commission = float(o.get("marketplace_commission") or 0)
     revenue = float(o.get("grand_total") or 0) - float(o.get("tax_amount") or 0)
-    total_cost = items_cost + shipping + handling
+    total_cost = items_cost + shipping + handling + commission
     profit = revenue - total_cost
     margin = (profit / revenue * 100) if revenue > 0 else 0
     return {
         "items_cost": round(items_cost, 2),
+        "marketplace_commission": round(commission, 2),
         "total_cost": round(total_cost, 2),
         "revenue": round(revenue, 2),
         "profit": round(profit, 2),
@@ -370,9 +554,16 @@ def settings_to_out(s: dict | None) -> SettingsOut:
         access_token_secret_set=bool(s.get("access_token_secret")),
         auto_sync_enabled=s.get("auto_sync_enabled", True),
         signature_method=s.get("signature_method", "HMAC-SHA1"),
+        mirakl_enabled=s.get("mirakl_enabled", False),
+        mirakl_base_url=s.get("mirakl_base_url", ""),
+        mirakl_api_key_set=bool(s.get("mirakl_api_key")),
+        mirakl_label=s.get("mirakl_label", "Worten"),
         last_sync_at=s.get("last_sync_at"),
         last_sync_status=s.get("last_sync_status"),
         last_sync_message=s.get("last_sync_message"),
+        last_mirakl_sync_at=s.get("last_mirakl_sync_at"),
+        last_mirakl_sync_status=s.get("last_mirakl_sync_status"),
+        last_mirakl_sync_message=s.get("last_mirakl_sync_message"),
     )
 
 @api.get("/settings", response_model=SettingsOut)
@@ -395,6 +586,14 @@ async def put_settings(body: SettingsIn, user: dict = Depends(get_current_user))
             doc["access_token_secret"] = existing["access_token_secret"]
         else:
             raise HTTPException(status_code=400, detail="Access Token Secret is required")
+    # Mirakl API key: optional unless mirakl_enabled is True
+    if not doc.get("mirakl_api_key") or doc["mirakl_api_key"] == "__KEEP__":
+        if existing.get("mirakl_api_key"):
+            doc["mirakl_api_key"] = existing["mirakl_api_key"]
+        elif doc.get("mirakl_enabled"):
+            raise HTTPException(status_code=400, detail="Mirakl API key is required when Mirakl is enabled")
+        else:
+            doc["mirakl_api_key"] = ""
     doc["id"] = SETTINGS_ID
     doc["updated_at"] = datetime.now(timezone.utc).isoformat()
     await db.settings.update_one({"id": SETTINGS_ID}, {"$set": doc}, upsert=True)
@@ -432,18 +631,38 @@ async def test_connection(body: Optional[SettingsIn] = None, user: dict = Depend
 async def sync_now(user: dict = Depends(get_current_user)):
     return await run_sync()
 
+@api.post("/orders/mirakl-sync")
+async def mirakl_sync_now(user: dict = Depends(get_current_user)):
+    return await run_mirakl_sync()
+
+@api.post("/orders/sync-all")
+async def sync_all(user: dict = Depends(get_current_user)):
+    """Trigger both Magento and Mirakl sync if enabled."""
+    s = await db.settings.find_one({"id": SETTINGS_ID}, {"_id": 0}) or {}
+    out: dict = {}
+    out["magento"] = await run_sync()
+    if s.get("mirakl_enabled"):
+        out["mirakl"] = await run_mirakl_sync()
+    return out
+
 @api.get("/orders")
 async def list_orders(
     user: dict = Depends(get_current_user),
     status: Optional[str] = None,
+    source: Optional[str] = None,  # "magento" | "mirakl"
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
     search: Optional[str] = None,
-    limit: int = Query(200, le=1000),
+    negative_margin_only: bool = False,
+    sort_by: str = "date",  # date | revenue | profit | margin
+    sort_dir: str = "desc",  # asc | desc
+    limit: int = Query(500, le=1000),
 ):
     q: dict = {}
     if status:
         q["status"] = status
+    if source:
+        q["source"] = source
     if date_from or date_to:
         q["created_at"] = {}
         if date_from:
@@ -460,6 +679,17 @@ async def list_orders(
     orders = []
     async for o in cursor:
         orders.append(order_with_profit(o))
+    if negative_margin_only:
+        orders = [o for o in orders if o["profit_data"]["profit"] < 0]
+    # Sort
+    sort_keys = {
+        "date": lambda o: o.get("created_at", ""),
+        "revenue": lambda o: o["profit_data"]["revenue"],
+        "profit": lambda o: o["profit_data"]["profit"],
+        "margin": lambda o: o["profit_data"]["margin_pct"],
+    }
+    keyfn = sort_keys.get(sort_by, sort_keys["date"])
+    orders.sort(key=keyfn, reverse=(sort_dir != "asc"))
     return orders
 
 @api.get("/orders/{order_id}")
@@ -656,13 +886,36 @@ async def seed_admin():
         }})
         logger.info("Admin password updated for %s", admin_email)
 
+async def migrate_orders_source():
+    """Backfill `source` and `source_order_id` on existing orders synced before multi-source support."""
+    res = await db.orders.update_many(
+        {"source": {"$exists": False}},
+        [{"$set": {
+            "source": "magento",
+            "source_order_id": "$magento_entity_id",
+            "source_label": "Site",
+            "marketplace_commission": {"$ifNull": ["$marketplace_commission", 0.0]},
+        }}],
+    )
+    if res.modified_count:
+        logger.info("Migrated %d orders with source/source_order_id", res.modified_count)
+
 @app.on_event("startup")
 async def on_startup():
     await db.users.create_index("email", unique=True)
-    await db.orders.create_index("magento_entity_id", unique=True)
     await db.orders.create_index("created_at")
     await db.products.create_index("sku", unique=True)
     await db.settings.create_index("id", unique=True)
+    # Drop legacy unique index on magento_entity_id if present (now we use (source, source_order_id))
+    try:
+        info = await db.orders.index_information()
+        if "magento_entity_id_1" in info:
+            await db.orders.drop_index("magento_entity_id_1")
+            logger.info("Dropped legacy unique index magento_entity_id_1")
+    except Exception:
+        pass
+    await migrate_orders_source()
+    await db.orders.create_index([("source", 1), ("source_order_id", 1)], unique=True, name="source_order_unique")
     await seed_admin()
     # schedule
     scheduler.add_job(auto_sync_job, "interval", minutes=SYNC_INTERVAL_MINUTES, id="auto_sync",

@@ -88,6 +88,15 @@ export default function OrderDetail() {
           <div className="flex items-center gap-3 mt-3 text-sm text-zinc-600">
             <span className="flex items-center gap-1.5"><Calendar className="w-3.5 h-3.5" />{fmtDate(order.created_at)}</span>
             <Badge variant="outline" className="capitalize">{order.status}</Badge>
+            <Badge
+              variant="outline"
+              data-testid="order-detail-source-badge"
+              className={order.source === "mirakl"
+                ? "bg-violet-50 text-violet-700 border-violet-200"
+                : "bg-zinc-100 text-zinc-700 border-zinc-200"}
+            >
+              {order.source === "mirakl" ? (order.source_label || "Worten") : "Site"}
+            </Badge>
           </div>
         </div>
         <div className="flex items-center gap-6 text-sm">
@@ -242,6 +251,9 @@ export default function OrderDetail() {
               <Row label="Items cost" value={eur(-p.items_cost)} muted />
               <Row label="Shipping cost" value={eur(-(order.shipping_cost || 0))} muted />
               <Row label="Handling cost" value={eur(-(order.handling_cost || 0))} muted />
+              {order.source === "mirakl" && (
+                <Row label="Marketplace commission" value={eur(-(order.marketplace_commission || 0))} muted />
+              )}
               <div className="border-t border-zinc-200 pt-3">
                 <Row
                   label="Profit"
